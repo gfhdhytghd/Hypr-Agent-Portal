@@ -88,7 +88,8 @@ add_library(hypr_agent_portal SHARED
 )
 
 set_target_properties(hypr_agent_portal PROPERTIES OUTPUT_NAME "hypr-agent-portal")
-add_custom_command(TARGET hypr_agent_portal POST_BUILD
+add_custom_target(hypr_agent_protal_compat ALL
+  DEPENDS hypr_agent_portal
   COMMAND ${CMAKE_COMMAND} -E copy_if_different
     $<TARGET_FILE:hypr_agent_portal>
     $<TARGET_FILE_DIR:hypr_agent_portal>/libhypr-agent-protal.so

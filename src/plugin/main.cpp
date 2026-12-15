@@ -16,22 +16,24 @@
 #include <hyprland/src/desktop/state/WindowState.hpp>
 #include <hyprland/src/desktop/view/window/Window.hpp>
 #include <hyprland/src/desktop/view/window/WindowPresentation.hpp>
-#include <hyprland/src/managers/fullscreen/FullscreenController.hpp>
+#include <hyprland/src/fullscreen/FullscreenController.hpp>
 #include <hyprland/src/event/EventBus.hpp>
 #include <hyprland/src/helpers/time/Time.hpp>
-#include <hyprland/src/managers/input/InputManager.hpp>
-#include <hyprland/src/managers/SeatManager.hpp>
-#include <hyprland/src/managers/eventLoop/EventLoopManager.hpp>
-#include <hyprland/src/managers/eventLoop/EventLoopTimer.hpp>
+#include <hyprland/src/input/InputManager.hpp>
+#include <hyprland/src/seat/SeatManager.hpp>
+#include <hyprland/src/eventLoop/EventLoopManager.hpp>
+#include <hyprland/src/eventLoop/EventLoopTimer.hpp>
 #include <hyprland/src/protocols/core/DataDevice.hpp>
 #include <hyprland/src/protocols/core/Seat.hpp>
 #include <hyprland/src/protocols/SessionLock.hpp>
+#include <hyprland/src/render/OpenGL.hpp>
 #include <hyprland/src/render/Renderer.hpp>
 #include <hyprland/src/render/Texture.hpp>
 #include <hyprland/src/render/gl/GLTexture.hpp>
 #include <hyprland/src/render/pass/TexPassElement.hpp>
 #include <hyprland/src/state/MonitorState.hpp>
-#include <hyprland/src/state/WorkspaceState.hpp>
+#include <hyprland/src/state/workspace/Query.hpp>
+#include <hyprland/src/state/workspace/State.hpp>
 #include <hyprland/src/xwayland/XSurface.hpp>
 #include <hyprland/src/xwayland/XWayland.hpp>
 #undef private
@@ -78,7 +80,7 @@ inline HANDLE g_pluginHandle = nullptr;
 
 namespace {
 
-using Render::GL::g_pHyprOpenGL;
+using EventLoop::CEventLoopTimer;
 
 std::vector<SP<CEventLoopTimer>> g_pointerRestoreTimers;
 std::vector<SP<CEventLoopTimer>> g_workspaceRestackTimers;
@@ -341,11 +343,11 @@ CBox agentIndicatorRenderedWindowBox(const PHLWINDOW& window) {
 }
 
 void damageAgentIndicator() {
-    if (!g_pHyprRenderer)
+    if (!Render::renderer())
         return;
     for (auto& [id, cursor] : g_agentCursors.entries) {
         for (const auto& box : cursor.damagedBoxes)
-            g_pHyprRenderer->damageBox(box);
+            Render::renderer()->damageBox(box);
         cursor.damagedBoxes.clear();
     }
 }
@@ -801,7 +803,7 @@ void prepareAgentCursor(const std::string& id, SAgentCursor& cursor, double now)
     if (!tile.texture && tile.pixels.empty())
         tile.pixels = CursorVisual::raster(CursorVisual::color(id), cursor.settings, cue, cue == 1 ? frame : frame == 8 ? 8 : 0);
 
-    if (!g_pHyprRenderer || !State::monitorState())
+    if (!Render::renderer() || !State::monitorState())
         return;
     const auto windowBox = agentIndicatorRenderedWindowBox(window);
     for (const auto& monitor : State::monitorState()->monitors()) {
@@ -812,12 +814,12 @@ void prepareAgentCursor(const std::string& id, SAgentCursor& cursor, double now)
             continue;
         box.expand(1);
         cursor.damagedBoxes.push_back(box);
-        g_pHyprRenderer->damageBox(box);
+        Render::renderer()->damageBox(box);
     }
 }
 
 void renderAgentIndicator(const Event::SRenderStageEvent& event) {
-    if (g_indicatorCaptureDepth || event.stage != RENDER_POST_WINDOW || !event.context || !configBool("show_indicator", true) || !g_pHyprOpenGL || !g_pHyprRenderer)
+    if (g_indicatorCaptureDepth || event.stage != RENDER_POST_WINDOW || !event.context || !configBool("show_indicator", true) || !Render::GL::gl() || !Render::renderer())
         return;
     auto& ctx = event.context->get();
     const auto current = ctx.m_data.currentWindow.lock();
@@ -854,7 +856,7 @@ void renderAgentIndicator(const Event::SRenderStageEvent& event) {
                 compat.tex = texture;
                 compat.box = box;
                 compat.a = static_cast<float>(alpha);
-                g_pHyprRenderer->addPassElement(ctx, makeUnique<CTexPassElement>(std::move(compat)));
+                Render::renderer()->addPassElement(ctx, makeUnique<CTexPassElement>(std::move(compat)));
             }
         }
         if (tile.texture) {
@@ -862,18 +864,18 @@ void renderAgentIndicator(const Event::SRenderStageEvent& event) {
             data.tex = tile.texture;
             data.box = box;
             data.a = static_cast<float>(alpha);
-            g_pHyprRenderer->addPassElement(ctx, makeUnique<CTexPassElement>(std::move(data)));
+            Render::renderer()->addPassElement(ctx, makeUnique<CTexPassElement>(std::move(data)));
         }
     }
 }
 
 void stopIndicatorTimer(SP<CEventLoopTimer>& timer) {
-    if (timer && g_pEventLoopManager) g_pEventLoopManager->removeTimer(timer);
+    if (timer && EventLoop::mgr()) EventLoop::mgr()->removeTimer(timer);
     timer.reset();
 }
 
 void scheduleIndicatorAnimation() {
-    if (!g_pEventLoopManager || g_indicatorAnimationTimer || g_agentCursors.entries.empty()) return;
+    if (!EventLoop::mgr() || g_indicatorAnimationTimer || g_agentCursors.entries.empty()) return;
     g_indicatorAnimationTimer=makeShared<CEventLoopTimer>(std::chrono::milliseconds(16),[](SP<CEventLoopTimer> self,void*) {
         const double now=cursorNowMs();
         damageAgentIndicator(); // includes last frame before expiry / closed target cleanup
@@ -882,8 +884,8 @@ void scheduleIndicatorAnimation() {
         std::erase_if(g_agentCursors.entries,[](const auto& e){return !e.second.window.lock();});
         if (previousSize != g_agentCursors.entries.size())
             indexAgentCursors();
-        if(g_agentCursors.entries.empty() || !g_pEventLoopManager) {
-            if(g_pEventLoopManager) g_pEventLoopManager->removeTimer(self);
+        if(g_agentCursors.entries.empty() || !EventLoop::mgr()) {
+            if(EventLoop::mgr()) EventLoop::mgr()->removeTimer(self);
             if(g_indicatorAnimationTimer.get()==self.get()) g_indicatorAnimationTimer.reset();
             return;
         }
@@ -901,7 +903,7 @@ void scheduleIndicatorAnimation() {
         }
         self->updateTimeout(std::chrono::milliseconds(static_cast<int>(delay)));
     },nullptr);
-    g_pEventLoopManager->addTimer(g_indicatorAnimationTimer);
+    EventLoop::mgr()->addTimer(g_indicatorAnimationTimer);
 }
 
 void scheduleIndicatorHide() {} // session lifecycle handled by the demand-driven animation timer
@@ -1186,8 +1188,8 @@ uint32_t nowMs() {
 }
 
 void removePointerTimer(const SP<CEventLoopTimer>& self) {
-    if (g_pEventLoopManager)
-        g_pEventLoopManager->removeTimer(self);
+    if (EventLoop::mgr())
+        EventLoop::mgr()->removeTimer(self);
 
     g_pointerRestoreTimers.erase(
         std::remove_if(g_pointerRestoreTimers.begin(), g_pointerRestoreTimers.end(), [&self](const auto& item) { return item.get() == self.get(); }),
@@ -1263,17 +1265,17 @@ bool compositorSessionLocked() {
 }
 
 bool exclusiveLayerSurfaceActive() {
-    return g_pInputManager && std::ranges::any_of(g_pInputManager->m_exclusiveKeyboardLSes, [](const auto& layer) { return static_cast<bool>(layer.lock()); });
+    return Input::mgr() && std::ranges::any_of(Input::mgr()->m_exclusiveKeyboardLSes, [](const auto& layer) { return static_cast<bool>(layer.lock()); });
 }
 
 bool keyboardGrabActive() {
-    return g_pSeatManager && static_cast<bool>(g_pSeatManager->m_seatGrab);
+    return Seat::mgr() && static_cast<bool>(Seat::mgr()->m_seatGrab);
 }
 
 std::optional<std::string> inputSafetyError(const TargetSurface& target) {
     if (compositorSessionLocked())
         return "hypr-agent-portal input is blocked while the compositor session is locked";
-    if (g_pSeatManager && g_pSeatManager->m_seatGrab && !g_pSeatManager->m_seatGrab->accepts(target.surface))
+    if (Seat::mgr() && Seat::mgr()->m_seatGrab && !Seat::mgr()->m_seatGrab->accepts(target.surface))
         return "hypr-agent-portal input is blocked by an active seat grab";
     if (exclusiveLayerSurfaceActive())
         return "hypr-agent-portal input is blocked by an exclusive layer surface";
@@ -1341,7 +1343,7 @@ bool sameClientFamily(const PHLWINDOW& root, const PHLWINDOW& candidate) {
 }
 
 PHLWINDOW xwaylandRelatedWindowAt(const PHLWINDOW& root, const Vector2D& globalPos) {
-    if (!g_pCompositor || !root || !root->backend().isX11())
+    if (!Core::compositor() || !root || !root->backend().isX11())
         return root;
 
     PHLWINDOW best = root;
@@ -1419,16 +1421,16 @@ void constrainRelatedWindowFocusAndLayer(const PHLWINDOW& window) {
 }
 
 void restackRelatedWindowWithRoot(const PHLWINDOW& root, const PHLWINDOW& window) {
-    if (!g_pCompositor || !root || !window || root == window)
+    if (!Core::compositor() || !root || !window || root == window)
         return;
 
     constrainRelatedWindowFocusAndLayer(window);
 
     Desktop::windowState()->raise(window);
 
-    if (g_pHyprRenderer) {
-        g_pHyprRenderer->damageWindow(root);
-        g_pHyprRenderer->damageWindow(window);
+    if (Render::renderer()) {
+        Render::renderer()->damageWindow(root);
+        Render::renderer()->damageWindow(window);
     }
 }
 
@@ -1453,7 +1455,7 @@ void placeRelatedWindowOnRootWorkspaceEarly(WorkspaceSession& session, const PHL
 }
 
 void scheduleRelatedWindowRestack(const PHLWINDOW& root, const PHLWINDOW& window, std::chrono::milliseconds delay) {
-    if (!g_pEventLoopManager || !root || !window || root == window)
+    if (!EventLoop::mgr() || !root || !window || root == window)
         return;
 
     PHLWINDOWREF rootRef{root};
@@ -1469,8 +1471,8 @@ void scheduleRelatedWindowRestack(const PHLWINDOW& root, const PHLWINDOW& window
                 }))
                 restackRelatedWindowWithRoot(root, window);
 
-            if (g_pEventLoopManager)
-                g_pEventLoopManager->removeTimer(self);
+            if (EventLoop::mgr())
+                EventLoop::mgr()->removeTimer(self);
 
             g_workspaceRestackTimers.erase(
                 std::remove_if(g_workspaceRestackTimers.begin(), g_workspaceRestackTimers.end(), [&self](const auto& item) { return item.get() == self.get(); }),
@@ -1479,7 +1481,7 @@ void scheduleRelatedWindowRestack(const PHLWINDOW& root, const PHLWINDOW& window
         nullptr);
 
     g_workspaceRestackTimers.push_back(timer);
-    g_pEventLoopManager->addTimer(timer);
+    EventLoop::mgr()->addTimer(timer);
 }
 
 void scheduleRelatedWindowRestacks(const PHLWINDOW& root, const PHLWINDOW& window) {
@@ -1489,7 +1491,7 @@ void scheduleRelatedWindowRestacks(const PHLWINDOW& root, const PHLWINDOW& windo
 }
 
 void moveRelatedWindowToSessionWorkspace(WorkspaceSession& session, const PHLWINDOW& window) {
-    if (!g_pCompositor || !window || !window->mapped())
+    if (!Core::compositor() || !window || !window->mapped())
         return;
 
     const auto root = session.root.lock();
@@ -1511,7 +1513,7 @@ void moveRelatedWindowToSessionWorkspace(WorkspaceSession& session, const PHLWIN
 
 void syncWorkspaceSession(WorkspaceSession& session) {
     const auto workspace = workspaceSessionTarget(session);
-    if (!g_pCompositor || !workspace)
+    if (!Core::compositor() || !workspace)
         return;
 
     // Only the open events can move a window across workspaces.
@@ -1611,7 +1613,7 @@ std::optional<std::string> processStartTimeForPid(pid_t pid) {
 }
 
 PHLWINDOW resolveTargetWindow(const std::string& rawSelector) {
-    if (!g_pCompositor)
+    if (!Core::compositor())
         return {};
     const auto identity = parseTargetSelectorIdentity(rawSelector);
     if (!identity.valid)
@@ -1632,7 +1634,7 @@ PHLWINDOW resolveTargetWindow(const std::string& rawSelector) {
 }
 
 std::optional<TargetSurface> resolveTargetSurface(const std::string& targetRegex, const Vector2D& globalPos) {
-    if (!g_pCompositor)
+    if (!Core::compositor())
         return std::nullopt;
 
     auto window = resolveTargetWindow(targetRegex);
@@ -1669,7 +1671,7 @@ std::optional<TargetSurface> resolveTargetSurface(const std::string& targetRegex
 std::optional<Vector2D> targetPointToGlobal(const std::string& targetRegex, const Vector2D& point, bool windowRelative) {
     if (!windowRelative)
         return point;
-    if (!g_pCompositor)
+    if (!Core::compositor())
         return std::nullopt;
 
     const auto window = resolveTargetWindow(targetRegex);
@@ -1681,7 +1683,7 @@ std::optional<Vector2D> targetPointToGlobal(const std::string& targetRegex, cons
 }
 
 std::optional<TargetSurface> resolveTargetMainSurface(const std::string& targetRegex) {
-    if (!g_pCompositor)
+    if (!Core::compositor())
         return std::nullopt;
 
     const auto window = resolveTargetWindow(targetRegex);
@@ -1698,10 +1700,10 @@ struct PointerFocusRestore {
     bool                   restored = false;
 
     PointerFocusRestore() {
-        if (!g_pSeatManager)
+        if (!Seat::mgr())
             return;
-        previousSurface = g_pSeatManager->m_state.pointerFocus.lock();
-        previousLocal = g_pSeatManager->m_lastLocalCoords;
+        previousSurface = Seat::mgr()->m_state.pointerFocus.lock();
+        previousLocal = Seat::mgr()->m_lastLocalCoords;
     }
 
     ~PointerFocusRestore() {
@@ -1709,21 +1711,21 @@ struct PointerFocusRestore {
     }
 
     void restoreNow(bool resetCurrentXWaylandFocus) {
-        if (restored || !g_pSeatManager)
+        if (restored || !Seat::mgr())
             return;
 
         if (resetCurrentXWaylandFocus) {
-            g_pSeatManager->m_state.pointerFocus.reset();
-            g_pSeatManager->m_state.pointerFocusResource.reset();
+            Seat::mgr()->m_state.pointerFocus.reset();
+            Seat::mgr()->m_state.pointerFocusResource.reset();
         }
 
         restored = true;
-        g_pSeatManager->setPointerFocus(livePointerSurface(previousSurface), previousLocal);
-        g_pSeatManager->sendPointerFrame();
+        Seat::mgr()->setPointerFocus(livePointerSurface(previousSurface), previousLocal);
+        Seat::mgr()->sendPointerFrame();
     }
 
     void restoreLater(Time::steady_dur delay, bool resetCurrentXWaylandFocus) {
-        if (restored || !g_pEventLoopManager)
+        if (restored || !EventLoop::mgr())
             return;
 
         auto previous = previousSurface;
@@ -1731,17 +1733,17 @@ struct PointerFocusRestore {
         auto timer = makeShared<CEventLoopTimer>(
             delay,
             [previous, local, resetCurrentXWaylandFocus](SP<CEventLoopTimer> self, void*) {
-                if (g_pSeatManager) {
+                if (Seat::mgr()) {
                     if (resetCurrentXWaylandFocus) {
-                        g_pSeatManager->m_state.pointerFocus.reset();
-                        g_pSeatManager->m_state.pointerFocusResource.reset();
+                        Seat::mgr()->m_state.pointerFocus.reset();
+                        Seat::mgr()->m_state.pointerFocusResource.reset();
                     }
-                    g_pSeatManager->setPointerFocus(livePointerSurface(previous), local);
-                    g_pSeatManager->sendPointerFrame();
+                    Seat::mgr()->setPointerFocus(livePointerSurface(previous), local);
+                    Seat::mgr()->sendPointerFrame();
                 }
 
-                if (g_pEventLoopManager)
-                    g_pEventLoopManager->removeTimer(self);
+                if (EventLoop::mgr())
+                    EventLoop::mgr()->removeTimer(self);
 
                 g_pointerRestoreTimers.erase(
                     std::remove_if(g_pointerRestoreTimers.begin(), g_pointerRestoreTimers.end(), [&self](const auto& item) { return item.get() == self.get(); }),
@@ -1751,11 +1753,11 @@ struct PointerFocusRestore {
 
         restored = true;
         g_pointerRestoreTimers.push_back(timer);
-        g_pEventLoopManager->addTimer(timer);
+        EventLoop::mgr()->addTimer(timer);
     }
 
     void restoreForTarget(const TargetSurface& target) {
-        if (!g_pSeatManager)
+        if (!Seat::mgr())
             return;
 
         if (target.window && target.window->backend().isX11()) {
@@ -1780,10 +1782,10 @@ struct KeyboardStateSnapshot {
 
 KeyboardStateSnapshot physicalKeyboardState() {
     KeyboardStateSnapshot state;
-    if (g_pInputManager)
-        state.pressedKeys = g_pInputManager->getKeysFromAllKBs();
+    if (Input::mgr())
+        state.pressedKeys = Input::mgr()->getKeysFromAllKBs();
 
-    const auto activeKeyboard = g_pSeatManager ? g_pSeatManager->m_keyboard.lock() : nullptr;
+    const auto activeKeyboard = Seat::mgr() ? Seat::mgr()->m_keyboard.lock() : nullptr;
     if (!activeKeyboard)
         return state;
 
@@ -1792,12 +1794,12 @@ KeyboardStateSnapshot physicalKeyboardState() {
     state.locked    = activeKeyboard->m_modifiersState.locked;
     state.group     = activeKeyboard->m_modifiersState.group;
 
-    if (!g_pInputManager)
+    if (!Input::mgr())
         return state;
 
-    for (const auto& keyboard : g_pInputManager->m_keyboards) {
+    for (const auto& keyboard : Input::mgr()->m_keyboards) {
         if (!keyboard || !keyboard->m_enabled || !keyboard->shareStates() ||
-            (keyboard->isVirtual() && g_pInputManager->shouldIgnoreVirtualKeyboard(keyboard)))
+            (keyboard->isVirtual() && Input::mgr()->shouldIgnoreVirtualKeyboard(keyboard)))
             continue;
         state.depressed |= keyboard->m_modifiersState.depressed;
         state.latched |= keyboard->m_modifiersState.latched;
@@ -1924,23 +1926,23 @@ class KeyboardResourceTransaction {
 };
 
 struct XWaylandKeyboardLease {
-    WP<CXWaylandSurface> previous;
-    WP<CXWaylandSurface> target;
+    WP<XWayland::CXWaylandSurface> previous;
+    WP<XWayland::CXWaylandSurface> target;
     bool                 active = false;
 };
 
 XWaylandKeyboardLease g_xwaylandKeyboardLease;
 
 void cancelXWaylandKeyboardRestoreTimer() {
-    if (g_xwaylandKeyboardRestoreTimer && g_pEventLoopManager)
-        g_pEventLoopManager->removeTimer(g_xwaylandKeyboardRestoreTimer);
+    if (g_xwaylandKeyboardRestoreTimer && EventLoop::mgr())
+        EventLoop::mgr()->removeTimer(g_xwaylandKeyboardRestoreTimer);
     g_xwaylandKeyboardRestoreTimer.reset();
 }
 
 void syncXWaylandFocus() {
-    if (!g_pXWayland || !g_pXWayland->m_wm)
+    if (!XWayland::xwayland() || !XWayland::xwayland()->m_wm)
         return;
-    auto* connection = g_pXWayland->m_wm->getConnection();
+    auto* connection = XWayland::xwayland()->m_wm->getConnection();
     if (!connection)
         return;
 
@@ -1959,7 +1961,7 @@ void restoreXWaylandKeyboardFocus() {
     const auto target   = g_xwaylandKeyboardLease.target.lock();
     g_xwaylandKeyboardLease = {};
 
-    if (!g_pXWayland || !g_pXWayland->m_wm || !target)
+    if (!XWayland::xwayland() || !XWayland::xwayland()->m_wm || !target)
         return;
     if (previous)
         previous->activate(true);
@@ -1969,18 +1971,18 @@ void restoreXWaylandKeyboardFocus() {
 }
 
 bool activateXWaylandKeyboardTarget(const TargetSurface& target) {
-    if (!target.window || !target.window->backend().isX11() || !g_pXWayland || !g_pXWayland->m_wm)
+    if (!target.window || !target.window->backend().isX11() || !XWayland::xwayland() || !XWayland::xwayland()->m_wm)
         return false;
 
-    const auto xTarget = g_pXWayland->m_wm->windowForXID(target.window->backend().clientID().id);
+    const auto xTarget = XWayland::xwayland()->m_wm->windowForXID(target.window->backend().clientID().id);
     if (!xTarget)
         return false;
     if (g_xwaylandKeyboardLease.active) {
         cancelXWaylandKeyboardRestoreTimer();
-        if (g_pXWayland->m_wm->m_focusedSurface.lock() != xTarget) {
+        if (XWayland::xwayland()->m_wm->m_focusedSurface.lock() != xTarget) {
             xTarget->activate(true);
             syncXWaylandFocus();
-            if (g_pXWayland->m_wm->m_focusedSurface.lock() != xTarget) {
+            if (XWayland::xwayland()->m_wm->m_focusedSurface.lock() != xTarget) {
                 restoreXWaylandKeyboardFocus();
                 return false;
             }
@@ -1989,13 +1991,13 @@ bool activateXWaylandKeyboardTarget(const TargetSurface& target) {
         return true;
     }
 
-    const auto previous = g_pXWayland->m_wm->m_focusedSurface.lock();
+    const auto previous = XWayland::xwayland()->m_wm->m_focusedSurface.lock();
     if (previous == xTarget)
         return false;
 
     xTarget->activate(true);
     syncXWaylandFocus();
-    if (g_pXWayland->m_wm->m_focusedSurface.lock() != xTarget)
+    if (XWayland::xwayland()->m_wm->m_focusedSurface.lock() != xTarget)
         return false;
 
     g_xwaylandKeyboardLease = {.previous = previous, .target = xTarget, .active = true};
@@ -2005,7 +2007,7 @@ bool activateXWaylandKeyboardTarget(const TargetSurface& target) {
 void restoreXWaylandKeyboardFocusLater(std::chrono::milliseconds delay) {
     if (!g_xwaylandKeyboardLease.active)
         return;
-    if (!g_pEventLoopManager || delay.count() <= 0) {
+    if (!EventLoop::mgr() || delay.count() <= 0) {
         restoreXWaylandKeyboardFocus();
         return;
     }
@@ -2015,13 +2017,13 @@ void restoreXWaylandKeyboardFocusLater(std::chrono::milliseconds delay) {
         delay,
         [](SP<CEventLoopTimer>, void*) { restoreXWaylandKeyboardFocus(); },
         nullptr);
-    g_pEventLoopManager->addTimer(g_xwaylandKeyboardRestoreTimer);
+    EventLoop::mgr()->addTimer(g_xwaylandKeyboardRestoreTimer);
 }
 
 void cancelPointerTimers() {
-    if (g_pEventLoopManager) {
+    if (EventLoop::mgr()) {
         for (const auto& timer : g_pointerRestoreTimers)
-            g_pEventLoopManager->removeTimer(timer);
+            EventLoop::mgr()->removeTimer(timer);
     }
     g_pointerRestoreTimers.clear();
 }
@@ -2035,10 +2037,10 @@ void recordPointerOperation(const std::string& id, bool completed) {
 }
 
 bool pointerFocusAccepts(const TargetSurface& target) {
-    if (!g_pSeatManager || !target.surface->good() || (PROTO::data && PROTO::data->dndActive()))
+    if (!Seat::mgr() || !target.surface->good() || (PROTO::data && PROTO::data->dndActive()))
         return false;
-    const auto resource = g_pSeatManager->m_state.pointerFocusResource.lock();
-    return g_pSeatManager->m_state.pointerFocus.lock() == target.surface &&
+    const auto resource = Seat::mgr()->m_state.pointerFocusResource.lock();
+    return Seat::mgr()->m_state.pointerFocus.lock() == target.surface &&
         resource && resource->client() == target.surface->client() &&
         std::ranges::any_of(resource->m_pointers, [](const auto& pointer) { return static_cast<bool>(pointer.lock()); });
 }
@@ -2047,30 +2049,30 @@ void finishAsyncPointerOperation(const std::shared_ptr<AsyncPointerOperation>& o
     if (!operation || g_asyncPointerOperation != operation)
         return;
 
-    if (g_pSeatManager) {
+    if (Seat::mgr()) {
         if (operation->buttonPressed) {
             const auto target = operation->lastTarget ? operation->lastTarget->lock() : std::nullopt;
             const auto pressed = operation->pressTarget ? operation->pressTarget->lock() : std::nullopt;
             // A release belongs to the client that received the press.
             const auto release = target && pressed && target->surface->client() == pressed->surface->client() ? target : pressed;
             if (release) {
-                g_pSeatManager->setPointerFocus(release->surface, release->local);
+                Seat::mgr()->setPointerFocus(release->surface, release->local);
                 if (pointerFocusAccepts(*release)) {
-                    g_pSeatManager->sendPointerMotion(nowMs(), release->local);
-                    g_pSeatManager->sendPointerButton(nowMs(), operation->button, WL_POINTER_BUTTON_STATE_RELEASED);
-                    g_pSeatManager->sendPointerFrame();
+                    Seat::mgr()->sendPointerMotion(nowMs(), release->local);
+                    Seat::mgr()->sendPointerButton(nowMs(), operation->button, WL_POINTER_BUTTON_STATE_RELEASED);
+                    Seat::mgr()->sendPointerFrame();
                 } else {
                     completed = false;
                 }
                 if (release->window->backend().isX11() && pointerFocusAccepts(*release)) {
-                    g_pSeatManager->m_state.pointerFocus.reset();
-                    g_pSeatManager->m_state.pointerFocusResource.reset();
+                    Seat::mgr()->m_state.pointerFocus.reset();
+                    Seat::mgr()->m_state.pointerFocusResource.reset();
                 }
             }
             completed = completed && release.has_value();
         }
-        g_pSeatManager->setPointerFocus(livePointerSurface(operation->previousSurface), operation->previousLocal);
-        g_pSeatManager->sendPointerFrame();
+        Seat::mgr()->setPointerFocus(livePointerSurface(operation->previousSurface), operation->previousLocal);
+        Seat::mgr()->sendPointerFrame();
     } else {
         completed = false;
     }
@@ -2090,12 +2092,12 @@ void releaseHeldPointerButtons(const auto& match) {
         if (!match(held))
             return false;
         const auto target = held.target.lock();
-        if (g_pSeatManager && target) {
+        if (Seat::mgr() && target) {
             PointerFocusRestore restore;
-            g_pSeatManager->setPointerFocus(target->surface, target->local);
+            Seat::mgr()->setPointerFocus(target->surface, target->local);
             if (pointerFocusAccepts(*target)) {
-                g_pSeatManager->sendPointerButton(nowMs(), held.button, WL_POINTER_BUTTON_STATE_RELEASED);
-                g_pSeatManager->sendPointerFrame();
+                Seat::mgr()->sendPointerButton(nowMs(), held.button, WL_POINTER_BUTTON_STATE_RELEASED);
+                Seat::mgr()->sendPointerFrame();
                 restore.restoreNow(target->window->backend().isX11());
             }
         }
@@ -2104,9 +2106,9 @@ void releaseHeldPointerButtons(const auto& match) {
 }
 
 void cancelWorkspaceSessionTimers() {
-    if (g_pEventLoopManager) {
+    if (EventLoop::mgr()) {
         for (const auto& timer : g_workspaceRestackTimers)
-            g_pEventLoopManager->removeTimer(timer);
+            EventLoop::mgr()->removeTimer(timer);
     }
     g_workspaceRestackTimers.clear();
 }
@@ -2179,10 +2181,10 @@ void expirePhysicalApprovalChallenge() {
 }
 
 bool physicalApprovalKeyHeld() {
-    if (!g_pInputManager)
+    if (!Input::mgr())
         return false;
 
-    return std::ranges::any_of(g_pInputManager->m_keyboards, [](const auto& keyboard) {
+    return std::ranges::any_of(Input::mgr()->m_keyboards, [](const auto& keyboard) {
         return keyboard && keyboard->m_enabled && !keyboard->isVirtual() && keyboard->getPressed(KEY_F12);
     });
 }
@@ -2201,10 +2203,10 @@ void handlePhysicalApprovalKey(const IKeyboard::SKeyEvent& event) {
 }
 
 void sendClipboardSelectionToNativeTarget(const TargetSurface& target) {
-    if (!target.surface || (target.window && target.window->backend().isX11()) || !PROTO::data || !g_pSeatManager)
+    if (!target.surface || (target.window && target.window->backend().isX11()) || !PROTO::data || !Seat::mgr())
         return;
 
-    const auto selection = g_pSeatManager->m_selection.currentSelection.lock();
+    const auto selection = Seat::mgr()->m_selection.currentSelection.lock();
     const auto device    = PROTO::data->dataDeviceForClient(target.surface->client());
     if (selection && device)
         PROTO::data->sendSelectionToDevice(device, selection);
@@ -2221,12 +2223,12 @@ void sendPointerScroll(double dx, double dy) {
             return;
         const auto discrete = static_cast<int32_t>(ticks > 0 ? std::ceil(ticks) : std::floor(ticks));
         const auto value120 = static_cast<int32_t>(std::round(ticks * 120.0));
-        g_pSeatManager->sendPointerAxis(nowMs(), axis, ticks * 15.0, discrete, value120, WL_POINTER_AXIS_SOURCE_WHEEL, WL_POINTER_AXIS_RELATIVE_DIRECTION_IDENTICAL);
+        Seat::mgr()->sendPointerAxis(nowMs(), axis, ticks * 15.0, discrete, value120, WL_POINTER_AXIS_SOURCE_WHEEL, WL_POINTER_AXIS_RELATIVE_DIRECTION_IDENTICAL);
     };
 
     sendAxis(WL_POINTER_AXIS_HORIZONTAL_SCROLL, dx);
     sendAxis(WL_POINTER_AXIS_VERTICAL_SCROLL, dy);
-    g_pSeatManager->sendPointerFrame();
+    Seat::mgr()->sendPointerFrame();
 }
 
 SDispatchResult dispatchPointerWithMode(const std::string& args, bool windowRelative) {
@@ -2252,7 +2254,7 @@ SDispatchResult dispatchPointerWithMode(const std::string& args, bool windowRela
         return {.success = false, .error = "hypr-agent-portal panic is active"};
     if (!configBool("allow_pointer", true))
         return {.success = false, .error = "hypr-agent-portal pointer dispatch is disabled"};
-    if (!g_pSeatManager)
+    if (!Seat::mgr())
         return {.success = false, .error = "seat manager is not ready"};
 
     auto parts = splitCsv(args);
@@ -2291,7 +2293,7 @@ SDispatchResult dispatchPointerWithMode(const std::string& args, bool windowRela
     const auto operationId = (action == "drag" || multiClick) && parts.size() > idIndex ? parts[idIndex] : "";
     if (!operationId.empty() && !validApprovalChallengeId(operationId))
         return {.success = false, .error = "invalid pointer operation ID"};
-    if (multiClick && !g_pEventLoopManager)
+    if (multiClick && !EventLoop::mgr())
         return {.success = false, .error = "event loop manager is not ready"};
     if (g_asyncPointerOperation)
         cancelAsyncPointerOperation();
@@ -2307,13 +2309,13 @@ SDispatchResult dispatchPointerWithMode(const std::string& args, bool windowRela
 
     PointerFocusRestore restore;
     activateXWaylandTarget(*target);
-    g_pSeatManager->setPointerFocus(target->surface, target->local);
+    Seat::mgr()->setPointerFocus(target->surface, target->local);
     if (!pointerFocusAccepts(*target))
         return {.success = false, .error = "target client cannot receive pointer events"};
-    g_pSeatManager->sendPointerMotion(nowMs(), target->local);
+    Seat::mgr()->sendPointerMotion(nowMs(), target->local);
 
     if (action == "move" || action == "motion") {
-        g_pSeatManager->sendPointerFrame();
+        Seat::mgr()->sendPointerFrame();
         showAgentIndicator(target->window, *globalPoint, action, cursorSession, visualSettings);
         restore.restoreForTarget(*target);
         return {.success = true};
@@ -2339,13 +2341,13 @@ SDispatchResult dispatchPointerWithMode(const std::string& args, bool windowRela
         if (!x2 || !y2 || !duration)
             return {.success = false, .error = "drag destination and duration must be finite numbers"};
 
-        g_pSeatManager->sendPointerButton(nowMs(), *button, WL_POINTER_BUTTON_STATE_PRESSED);
-        g_pSeatManager->sendPointerFrame();
+        Seat::mgr()->sendPointerButton(nowMs(), *button, WL_POINTER_BUTTON_STATE_PRESSED);
+        Seat::mgr()->sendPointerFrame();
 
         const double durationSec = std::clamp(*duration, 0.0, 3.0);
         const int    steps       = std::clamp(static_cast<int>(std::round(std::max(0.05, durationSec) * 60.0)), 4, 60);
 
-        if (g_pEventLoopManager && durationSec > 0.0) {
+        if (EventLoop::mgr() && durationSec > 0.0) {
             auto state = std::make_shared<AsyncPointerOperation>();
             state->selector = parts[0];
             state->root = resolveTargetWindow(parts[0]);
@@ -2374,7 +2376,7 @@ SDispatchResult dispatchPointerWithMode(const std::string& args, bool windowRela
                 auto           timer = makeShared<CEventLoopTimer>(
                     std::chrono::milliseconds(delayMs),
                     [state, point](SP<CEventLoopTimer> self, void*) {
-                        if (g_pSeatManager && g_asyncPointerOperation == state) {
+                        if (Seat::mgr() && g_asyncPointerOperation == state) {
                             const auto global = targetPointToGlobal(state->selector, point, state->windowRelative);
                             const auto stepTarget = global ? resolveTargetSurface(state->selector, *global) : std::optional<TargetSurface>{};
                             if (stepTarget) {
@@ -2385,13 +2387,13 @@ SDispatchResult dispatchPointerWithMode(const std::string& args, bool windowRela
                                 }
                                 state->lastTarget.emplace(*stepTarget);
                                 state->lastGlobal = *global;
-                                g_pSeatManager->setPointerFocus(stepTarget->surface, stepTarget->local);
+                                Seat::mgr()->setPointerFocus(stepTarget->surface, stepTarget->local);
                                 if (!pointerFocusAccepts(*stepTarget)) {
                                     cancelAsyncPointerOperation();
                                     return;
                                 }
-                                g_pSeatManager->sendPointerMotion(nowMs(), stepTarget->local);
-                                g_pSeatManager->sendPointerFrame();
+                                Seat::mgr()->sendPointerMotion(nowMs(), stepTarget->local);
+                                Seat::mgr()->sendPointerFrame();
                                 showAgentIndicator(stepTarget->window, *global, "drag", state->cursorSession, state->cursorSettings);
                             }
                         }
@@ -2399,7 +2401,7 @@ SDispatchResult dispatchPointerWithMode(const std::string& args, bool windowRela
                     },
                     nullptr);
                 g_pointerRestoreTimers.push_back(timer);
-                g_pEventLoopManager->addTimer(timer);
+                EventLoop::mgr()->addTimer(timer);
             }
 
             auto releaseTimer = makeShared<CEventLoopTimer>(
@@ -2409,7 +2411,7 @@ SDispatchResult dispatchPointerWithMode(const std::string& args, bool windowRela
                         const auto point = targetPointToGlobal(state->selector, state->end, state->windowRelative);
                         const auto target = point ? resolveTargetSurface(state->selector, *point) : std::nullopt;
                         const auto pressed = state->pressTarget->lock();
-                        const bool completed = g_pSeatManager && target && pressed &&
+                        const bool completed = Seat::mgr() && target && pressed &&
                             target->surface->client() == pressed->surface->client() && !inputSafetyError(*target);
                         if (completed) {
                             state->lastTarget.emplace(*target);
@@ -2421,7 +2423,7 @@ SDispatchResult dispatchPointerWithMode(const std::string& args, bool windowRela
                 },
                 nullptr);
             g_pointerRestoreTimers.push_back(releaseTimer);
-            g_pEventLoopManager->addTimer(releaseTimer);
+            EventLoop::mgr()->addTimer(releaseTimer);
             return {.success = true};
         }
 
@@ -2435,20 +2437,20 @@ SDispatchResult dispatchPointerWithMode(const std::string& args, bool windowRela
             const auto stepTarget = global ? resolveTargetSurface(parts[0], *global) : std::nullopt;
             if (!stepTarget || stepTarget->surface->client() != target->surface->client() || inputSafetyError(*stepTarget))
                 continue;
-            g_pSeatManager->setPointerFocus(stepTarget->surface, stepTarget->local);
+            Seat::mgr()->setPointerFocus(stepTarget->surface, stepTarget->local);
             if (!pointerFocusAccepts(*stepTarget))
                 continue;
             lastTarget = *stepTarget;
             lastGlobal = *global;
-            g_pSeatManager->sendPointerMotion(nowMs(), lastTarget.local);
-            g_pSeatManager->sendPointerFrame();
+            Seat::mgr()->sendPointerMotion(nowMs(), lastTarget.local);
+            Seat::mgr()->sendPointerFrame();
             completed = step == steps;
         }
 
-        g_pSeatManager->setPointerFocus(lastTarget.surface, lastTarget.local);
+        Seat::mgr()->setPointerFocus(lastTarget.surface, lastTarget.local);
         if (pointerFocusAccepts(lastTarget)) {
-            g_pSeatManager->sendPointerButton(nowMs(), *button, WL_POINTER_BUTTON_STATE_RELEASED);
-            g_pSeatManager->sendPointerFrame();
+            Seat::mgr()->sendPointerButton(nowMs(), *button, WL_POINTER_BUTTON_STATE_RELEASED);
+            Seat::mgr()->sendPointerFrame();
         } else {
             completed = false;
         }
@@ -2460,18 +2462,18 @@ SDispatchResult dispatchPointerWithMode(const std::string& args, bool windowRela
 
     if (action == "click") {
         showAgentIndicator(target->window, *globalPoint, action, cursorSession, visualSettings);
-        g_pSeatManager->sendPointerButton(nowMs(), *button, WL_POINTER_BUTTON_STATE_PRESSED);
-        g_pSeatManager->sendPointerButton(nowMs(), *button, WL_POINTER_BUTTON_STATE_RELEASED);
-        g_pSeatManager->sendPointerFrame();
+        Seat::mgr()->sendPointerButton(nowMs(), *button, WL_POINTER_BUTTON_STATE_PRESSED);
+        Seat::mgr()->sendPointerButton(nowMs(), *button, WL_POINTER_BUTTON_STATE_RELEASED);
+        Seat::mgr()->sendPointerFrame();
         restore.restoreLater(std::chrono::milliseconds(120), target->window && target->window->backend().isX11());
         return {.success = true};
     }
 
     if (multiClick) {
         showAgentIndicator(target->window, *globalPoint, action, cursorSession, visualSettings);
-        g_pSeatManager->sendPointerButton(nowMs(), *button, WL_POINTER_BUTTON_STATE_PRESSED);
-        g_pSeatManager->sendPointerButton(nowMs(), *button, WL_POINTER_BUTTON_STATE_RELEASED);
-        g_pSeatManager->sendPointerFrame();
+        Seat::mgr()->sendPointerButton(nowMs(), *button, WL_POINTER_BUTTON_STATE_PRESSED);
+        Seat::mgr()->sendPointerButton(nowMs(), *button, WL_POINTER_BUTTON_STATE_RELEASED);
+        Seat::mgr()->sendPointerFrame();
 
         auto operation = std::make_shared<AsyncPointerOperation>();
         operation->id = operationId;
@@ -2496,27 +2498,27 @@ SDispatchResult dispatchPointerWithMode(const std::string& args, bool windowRela
                     const auto point = targetPointToGlobal(operation->selector, operation->start, operation->windowRelative);
                     const auto target = point ? resolveTargetSurface(operation->selector, *point) : std::nullopt;
                     const auto previous = operation->lastTarget->lock();
-                    if (!g_pSeatManager || !target || !previous || target->surface->client() != previous->surface->client() || inputSafetyError(*target)) {
+                    if (!Seat::mgr() || !target || !previous || target->surface->client() != previous->surface->client() || inputSafetyError(*target)) {
                         finishAsyncPointerOperation(operation, false);
                     } else {
-                        g_pSeatManager->setPointerFocus(target->surface, target->local);
+                        Seat::mgr()->setPointerFocus(target->surface, target->local);
                         if (!pointerFocusAccepts(*target)) {
                             finishAsyncPointerOperation(operation, false);
                             removePointerTimer(self);
                             return;
                         }
-                        g_pSeatManager->sendPointerMotion(nowMs(), target->local);
-                        g_pSeatManager->sendPointerButton(nowMs(), operation->button, WL_POINTER_BUTTON_STATE_PRESSED);
-                        g_pSeatManager->sendPointerButton(nowMs(), operation->button, WL_POINTER_BUTTON_STATE_RELEASED);
-                        g_pSeatManager->sendPointerFrame();
+                        Seat::mgr()->sendPointerMotion(nowMs(), target->local);
+                        Seat::mgr()->sendPointerButton(nowMs(), operation->button, WL_POINTER_BUTTON_STATE_PRESSED);
+                        Seat::mgr()->sendPointerButton(nowMs(), operation->button, WL_POINTER_BUTTON_STATE_RELEASED);
+                        Seat::mgr()->sendPointerFrame();
                         showAgentIndicator(target->window, *point, "doubleclick", operation->cursorSession, operation->cursorSettings);
                         if (--remaining > 0) {
                             self->updateTimeout(std::chrono::milliseconds(180));
                             return;
                         }
                         if (target->window->backend().isX11()) {
-                            g_pSeatManager->m_state.pointerFocus.reset();
-                            g_pSeatManager->m_state.pointerFocusResource.reset();
+                            Seat::mgr()->m_state.pointerFocus.reset();
+                            Seat::mgr()->m_state.pointerFocusResource.reset();
                         }
                         finishAsyncPointerOperation(operation, true);
                     }
@@ -2526,15 +2528,15 @@ SDispatchResult dispatchPointerWithMode(const std::string& args, bool windowRela
             nullptr);
 
         g_pointerRestoreTimers.push_back(timer);
-        g_pEventLoopManager->addTimer(timer);
+        EventLoop::mgr()->addTimer(timer);
         return {.success = true};
     }
 
     if (action == "press" || action == "down") {
         showAgentIndicator(target->window, *globalPoint, action, cursorSession, visualSettings);
         g_heldPointerButtons.push_back({SavedPointerTarget(*target), cursorSession, *button});
-        g_pSeatManager->sendPointerButton(nowMs(), *button, WL_POINTER_BUTTON_STATE_PRESSED);
-        g_pSeatManager->sendPointerFrame();
+        Seat::mgr()->sendPointerButton(nowMs(), *button, WL_POINTER_BUTTON_STATE_PRESSED);
+        Seat::mgr()->sendPointerFrame();
         restore.restoreForTarget(*target);
         return {.success = true};
     }
@@ -2544,14 +2546,14 @@ SDispatchResult dispatchPointerWithMode(const std::string& args, bool windowRela
         if (held != g_heldPointerButtons.end()) {
             const auto pressed = held->target.lock();
             if (pressed && pressed->surface->client() != target->surface->client()) {
-                g_pSeatManager->setPointerFocus(pressed->surface, pressed->local);
+                Seat::mgr()->setPointerFocus(pressed->surface, pressed->local);
                 if (!pointerFocusAccepts(*pressed))
                     return {.success = false, .error = "held pointer target cannot receive its release"};
             }
             g_heldPointerButtons.erase(held);
         }
-        g_pSeatManager->sendPointerButton(nowMs(), *button, WL_POINTER_BUTTON_STATE_RELEASED);
-        g_pSeatManager->sendPointerFrame();
+        Seat::mgr()->sendPointerButton(nowMs(), *button, WL_POINTER_BUTTON_STATE_RELEASED);
+        Seat::mgr()->sendPointerFrame();
         restore.restoreForTarget(*target);
         return {.success = true};
     }
@@ -2568,7 +2570,7 @@ SDispatchResult dispatchPointerRelative(const std::string& args) {
 }
 
 SDispatchResult dispatchIndicator(const std::string& args) {
-    if (!g_pCompositor)
+    if (!Core::compositor())
         return {.success = false, .error = "compositor is not ready"};
 
     if(args.size()>2048) return {.success=false,.error="indicator arguments exceed 2048 bytes"};
@@ -2625,7 +2627,7 @@ SDispatchResult dispatchKeyboard(const std::string& args) {
         return {.success = false, .error = "hypr-agent-portal panic is active"};
     if (!configBool("allow_keyboard", true))
         return {.success = false, .error = "hypr-agent-portal keyboard dispatch is disabled"};
-    if (!g_pSeatManager)
+    if (!Seat::mgr())
         return {.success = false, .error = "seat manager is not ready"};
 
     auto parts = splitCsv(args);
@@ -2823,7 +2825,7 @@ SDispatchResult dispatchSession(const std::string& args) {
         return {.success = false, .error = "hypr-agent-portal session dispatch is blocked while the compositor session is locked"};
     if (!configBool("allow_session", true))
         return {.success = false, .error = "hypr-agent-portal session dispatch is disabled"};
-    if (!g_pCompositor)
+    if (!Core::compositor())
         return {.success = false, .error = "compositor is not ready"};
 
     if (action == "begin") {
@@ -2894,9 +2896,9 @@ SDispatchResult manageActionResult(Config::Actions::ActionResult result) {
 }
 
 PHLWORKSPACE resolveManageWorkspace(const std::string& selector) {
-    if (!State::workspaceState())
+    if (!State::Workspace::state())
         return {};
-    return State::workspaceState()->query().input(selector).run();
+    return State::Workspace::state()->query().input(selector).run();
 }
 
 bool validManageWorkspaceName(const std::string& name) {
@@ -3417,15 +3419,15 @@ APICALL EXPORT void PLUGIN_EXIT() {
     g_agentPanicActive = false;
     g_physicalApprovalChallenge.reset();
 
-    if (g_pEventLoopManager) {
+    if (EventLoop::mgr()) {
         for (const auto& timer : g_pointerRestoreTimers)
-            g_pEventLoopManager->removeTimer(timer);
+            EventLoop::mgr()->removeTimer(timer);
         for (const auto& timer : g_workspaceRestackTimers)
-            g_pEventLoopManager->removeTimer(timer);
+            EventLoop::mgr()->removeTimer(timer);
         if (g_indicatorHideTimer)
-            g_pEventLoopManager->removeTimer(g_indicatorHideTimer);
+            EventLoop::mgr()->removeTimer(g_indicatorHideTimer);
         if (g_indicatorAnimationTimer)
-            g_pEventLoopManager->removeTimer(g_indicatorAnimationTimer);
+            EventLoop::mgr()->removeTimer(g_indicatorAnimationTimer);
     }
     g_pointerRestoreTimers.clear();
     g_workspaceRestackTimers.clear();

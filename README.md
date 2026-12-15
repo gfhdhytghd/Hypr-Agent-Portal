@@ -38,11 +38,11 @@ plain `hyprctl dispatch` discards Lua return values. The CLI waits for timed
 drag and multi-click events to finish when the plugin reports completion.
 Older plugins retain their dispatch acknowledgement behavior.
 
-The screenshot dispatcher renders active monitor workspaces into RGBA artifacts from inside Hyprland, then writes a JSON session file. When a window selector is supplied, it renders that window directly into an offscreen framebuffer, so the artifact is not occluded by other windows. The pointer dispatcher resolves targets through `Desktop::viewState()->query()`, focuses the target surface only for the injected pointer events, sends motion/button/frame events through `g_pSeatManager`, then restores the previous pointer focus. Successful background pointer actions also render a non-interactive Cua-inspired session cursor overlay with the target window's render pass, so it appears on the controlled app when that app is visible instead of being drawn as a global topmost layer.
+The screenshot dispatcher renders active monitor workspaces into RGBA artifacts from inside Hyprland, then writes a JSON session file. When a window selector is supplied, it renders that window directly into an offscreen framebuffer, so the artifact is not occluded by other windows. The pointer dispatcher resolves targets through `Desktop::viewState()->query()`, focuses the target surface only for the injected pointer events, sends motion/button/frame events through `Seat::mgr()`, then restores the previous pointer focus. Successful background pointer actions also render a non-interactive Cua-inspired session cursor overlay with the target window's render pass, so it appears on the controlled app when that app is visible instead of being drawn as a global topmost layer.
 
 For XWayland windows, the dispatcher sends to the `wlSurface()` resource and scales surface-local coordinates by `backend().surfaceScale()`. If the requested global coordinate lands on a same-process XWayland helper window, such as a search popup, pointer and keyboard dispatch are automatically routed to that related window. For native Wayland windows, it resolves subsurfaces through the root `CWLSurfaceResource::at()` traversal so they receive surface-local coordinates.
 
-The keyboard dispatcher sends a transactional enter/key/leave sequence directly to the target client's `CWLKeyboardResource`; it does not change `g_pSeatManager`'s global keyboard focus. If the human and agent targets belong to the same Wayland client, the previous surface, held keys, and modifier state are restored synchronously before the dispatcher returns. Native clipboard paste also sends the current selection offer directly to the target data device before Ctrl+V.
+The keyboard dispatcher sends a transactional enter/key/leave sequence directly to the target client's `CWLKeyboardResource`; it does not change `Seat::mgr()`'s global keyboard focus. If the human and agent targets belong to the same Wayland client, the previous surface, held keys, and modifier state are restored synchronously before the dispatcher returns. Native clipboard paste also sends the current selection offer directly to the target data device before Ctrl+V.
 
 XWayland applications share one X input focus, so they use a short compatibility lease instead of the fully isolated native path. Repeated agent keys extend that lease, while any real compositor keyboard event restores the previous X focus before the physical key is delivered. The MCP text path first uses AT-SPI when the target snapshot identifies a focused editable control, then falls back to the resource-level key or clipboard lanes.
 
@@ -60,13 +60,13 @@ cmake --build build
 ```
 
 The `hyprland-master` branch targets upstream Hyprland `main` at
-`6cea1c9000165431b756d7c904676863ef6ca60f` (`VERSION`: `0.57.0`).
+`73dbaf0953a56e5029801f2b732f121b04e680ff` (`VERSION`: `0.57.0`).
 Build and install that revision into a separate prefix. Point pkg-config and
 `PATH` at that prefix when configuring the plugin:
 
 ```sh
 git clone https://github.com/hyprwm/Hyprland.git build-upstream
-git -C build-upstream checkout 6cea1c9000165431b756d7c904676863ef6ca60f
+git -C build-upstream checkout 73dbaf0953a56e5029801f2b732f121b04e680ff
 git -C build-upstream submodule update --init --recursive
 cmake -S build-upstream -B build-upstream/build -G Ninja \
   -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PWD/build-hyprland-prefix"

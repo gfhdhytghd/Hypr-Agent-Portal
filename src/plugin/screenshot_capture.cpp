@@ -13,8 +13,8 @@
 #include <hyprland/src/desktop/view/window/WindowPresentation.hpp>
 #include <hyprland/src/desktop/view/WLSurface.hpp>
 #include <hyprland/src/helpers/time/Time.hpp>
-#include <hyprland/src/managers/input/InputManager.hpp>
-#include <hyprland/src/render/GLRenderer.hpp>
+#include <hyprland/src/input/InputManager.hpp>
+#include <hyprland/src/render/OpenGL.hpp>
 #include <hyprland/src/render/Renderer.hpp>
 #include <hyprland/src/render/gl/GLFramebuffer.hpp>
 #include <hyprland/src/state/MonitorState.hpp>
@@ -47,8 +47,6 @@
 #include <sys/random.h>
 #include <unistd.h>
 #include <vector>
-
-using Render::GL::g_pHyprOpenGL;
 
 namespace hypr_agent_portal {
 namespace {
@@ -317,10 +315,10 @@ class WindowAnimationGoalOverride {
 };
 
 bool renderMonitorArtifact(const PHLMONITOR& monitor, const Time::steady_tp& frozenTime, const std::filesystem::path& path, int& width, int& height) {
-    if (!monitor || !monitor->m_activeWorkspace || !g_pHyprRenderer || !g_pHyprOpenGL)
+    if (!monitor || !monitor->m_activeWorkspace || !Render::renderer() || !Render::GL::gl())
         return false;
 
-    auto& ctx = g_pHyprRenderer->context();
+    auto& ctx = Render::renderer()->context();
     // FULL_FAKE exports upright logical-axis pixels on this Hyprland branch.
     width = positiveRoundedIntFromDouble(monitor->m_transformedSize.x);
     height = positiveRoundedIntFromDouble(monitor->m_transformedSize.y);
@@ -337,18 +335,18 @@ bool renderMonitorArtifact(const PHLMONITOR& monitor, const Time::steady_tp& fro
     const bool previousBlockShader = ctx.m_data.blockScreenShader;
     CRegion    fakeDamage{0, 0, width, height};
 
-    g_pHyprOpenGL->makeEGLCurrent();
-    if (!g_pHyprRenderer->beginRender(monitor, fakeDamage, Render::RENDER_MODE_FULL_FAKE, nullptr, framebuffer)) {
+    Render::GL::gl()->makeEGLCurrent();
+    if (!Render::renderer()->beginRender(monitor, fakeDamage, Render::RENDER_MODE_FULL_FAKE, nullptr, framebuffer)) {
         ctx.m_blockSurfaceFeedback = previousBlockFeedback;
         return false;
     }
 
     ctx.m_blockSurfaceFeedback = true;
-    g_pHyprRenderer->draw(ctx, CClearPassElement::SClearData{CHyprColor{0.0, 0.0, 0.0, 1.0}});
-    g_pHyprRenderer->startRenderPass(ctx);
-    g_pHyprRenderer->renderWorkspace(ctx, monitor, monitor->m_activeWorkspace, frozenTime, CBox{0, 0, static_cast<double>(width), static_cast<double>(height)});
+    Render::renderer()->draw(ctx, CClearPassElement::SClearData{CHyprColor{0.0, 0.0, 0.0, 1.0}});
+    Render::renderer()->startRenderPass(ctx);
+    Render::renderer()->renderWorkspace(ctx, monitor, monitor->m_activeWorkspace, frozenTime, CBox{0, 0, static_cast<double>(width), static_cast<double>(height)});
     ctx.m_data.blockScreenShader = true;
-    g_pHyprRenderer->endRender();
+    Render::renderer()->endRender();
     ctx.m_data.blockScreenShader = previousBlockShader;
     ctx.m_blockSurfaceFeedback = previousBlockFeedback;
 
@@ -363,10 +361,10 @@ bool renderWindowArtifact(const PHLWINDOW& window,
                           int& width,
                           int& height,
                           CBox& artifactBox) {
-    if (!window || !monitor || !g_pHyprRenderer || !g_pHyprOpenGL)
+    if (!window || !monitor || !Render::renderer() || !Render::GL::gl())
         return false;
 
-    auto& ctx = g_pHyprRenderer->context();
+    auto& ctx = Render::renderer()->context();
     WindowAnimationGoalOverride windowGoal(window);
     const CBox mainBox = renderedWindowMainSurfaceBox(window);
     CBox sourceCropBox = mainBox.copy().translate(-monitor->m_position).scale(monitor->m_scale <= 0.0 ? 1.0 : monitor->m_scale).round();
@@ -409,8 +407,8 @@ bool renderWindowArtifact(const PHLWINDOW& window,
     const bool previousRenderingSnapshot = ctx.m_renderingSnapshot;
     CRegion    fakeDamage{0, 0, framebufferWidth, framebufferHeight};
 
-    g_pHyprOpenGL->makeEGLCurrent();
-    if (!g_pHyprRenderer->beginRender(monitor, fakeDamage, Render::RENDER_MODE_FULL_FAKE, nullptr, framebuffer)) {
+    Render::GL::gl()->makeEGLCurrent();
+    if (!Render::renderer()->beginRender(monitor, fakeDamage, Render::RENDER_MODE_FULL_FAKE, nullptr, framebuffer)) {
         ctx.m_blockSurfaceFeedback = previousBlockFeedback;
         return false;
     }
@@ -419,14 +417,14 @@ bool renderWindowArtifact(const PHLWINDOW& window,
     ctx.m_renderingSnapshot = true;
     {
         FullSurfaceVisibleRegionOverride fullVisibleRegion(window);
-        g_pHyprRenderer->draw(ctx, CClearPassElement::SClearData{CHyprColor{0.0, 0.0, 0.0, 0.0}});
-        g_pHyprRenderer->startRenderPass(ctx);
-        g_pHyprRenderer->renderWindow(ctx, window, monitor, presentation, frozenTime, false, Render::RENDER_PASS_ALL, false, false);
+        Render::renderer()->draw(ctx, CClearPassElement::SClearData{CHyprColor{0.0, 0.0, 0.0, 0.0}});
+        Render::renderer()->startRenderPass(ctx);
+        Render::renderer()->renderWindow(ctx, window, monitor, presentation, frozenTime, false, Render::RENDER_PASS_ALL, false, false);
     }
     ctx.m_renderingSnapshot = previousRenderingSnapshot;
 
     ctx.m_data.blockScreenShader = true;
-    g_pHyprRenderer->endRender();
+    Render::renderer()->endRender();
     ctx.m_data.blockScreenShader = previousBlockShader;
     ctx.m_blockSurfaceFeedback = previousBlockFeedback;
 
@@ -455,8 +453,8 @@ Json monitorRectJson(const PHLMONITOR& monitor) {
 bool isWindowVisible(const PHLWINDOW& window) {
     if (!window || !window->mapped() || window->isHidden() || !window->m_workspace)
         return false;
-    if (g_pHyprRenderer)
-        return g_pHyprRenderer->shouldRenderWindow(window);
+    if (Render::renderer())
+        return Render::renderer()->shouldRenderWindow(window);
     return static_cast<bool>(window->m_state & Desktop::View::WINDOW_STATE_PINNED) || window->m_workspace->visible();
 }
 
@@ -572,7 +570,7 @@ class ArtifactCleanup {
 } // namespace
 
 ScreenshotResult captureScreenshotSession(const std::filesystem::path& outputJsonPath, const PHLWINDOW& targetWindow) {
-    if (!g_pCompositor || !g_pHyprRenderer || !g_pHyprOpenGL)
+    if (!Core::compositor() || !Render::renderer() || !Render::GL::gl())
         return {.success = false, .error = "Hyprland renderer is not ready"};
     if (outputJsonPath.empty())
         return {.success = false, .error = "missing output json path"};
@@ -625,8 +623,8 @@ ScreenshotResult captureScreenshotSession(const std::filesystem::path& outputJso
     root["monitors"] = Json::array();
     root["windows"] = Json::array();
 
-    if (g_pInputManager) {
-        const auto cursor = g_pInputManager->getMouseCoordsInternal();
+    if (Input::mgr()) {
+        const auto cursor = Input::mgr()->getMouseCoordsInternal();
         root["cursorPosition"] = Json{{"x", cursor.x}, {"y", cursor.y}};
     }
 

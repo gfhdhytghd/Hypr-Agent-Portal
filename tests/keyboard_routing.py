@@ -145,7 +145,7 @@ def test_plugin_focus_invariants() -> None:
     dispatcher = source[start:end]
     assert "KeyboardResourceTransaction" in dispatcher
     assert "setKeyboardFocus" not in dispatcher
-    assert "g_pSeatManager->sendKeyboard" not in dispatcher
+    assert "Seat::mgr()->sendKeyboard" not in dispatcher
     assert "targetKeyConflictsWithPhysicalInput" in dispatcher
     assert "restoreXWaylandKeyboardFocusLater" in dispatcher
     assert "input.keyboard.key.listen" in source

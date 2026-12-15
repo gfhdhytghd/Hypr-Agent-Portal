@@ -10,10 +10,10 @@ namespace hypr_agent_portal {
 // IWindowBackend::parent() filters unmapped parents. Keep the old x11Parent()
 // semantics for related-window routing and screenshot transient metadata.
 inline PHLWINDOW x11ParentWindow(const PHLWINDOW& window) {
-    if (!window || !window->backend().isX11() || !g_pXWayland || !g_pXWayland->m_wm)
+    if (!window || !window->backend().isX11() || !XWayland::xwayland() || !XWayland::xwayland()->m_wm)
         return {};
 
-    const auto surface = g_pXWayland->m_wm->windowForXID(window->backend().clientID().id);
+    const auto surface = XWayland::xwayland()->m_wm->windowForXID(window->backend().clientID().id);
     if (!surface || !surface->m_parent)
         return {};
 

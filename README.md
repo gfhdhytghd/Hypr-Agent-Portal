@@ -60,13 +60,13 @@ cmake --build build
 ```
 
 The `hyprland-master` branch targets upstream Hyprland `main` at
-`7648e2ed31588680d6c67a75ce7127e0df674995` (`VERSION`: `0.57.0`).
+`d709fb08229598b992fdaf579a249ea408ea47df` (`VERSION`: `0.57.0`).
 Build and install that revision into a separate prefix. Point pkg-config and
 `PATH` at that prefix when configuring the plugin:
 
 ```sh
 git clone https://github.com/hyprwm/Hyprland.git build-upstream
-git -C build-upstream checkout 7648e2ed31588680d6c67a75ce7127e0df674995
+git -C build-upstream checkout d709fb08229598b992fdaf579a249ea408ea47df
 git -C build-upstream submodule update --init --recursive
 cmake -S build-upstream -B build-upstream/build -G Ninja \
   -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PWD/build-hyprland-prefix"

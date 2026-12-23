@@ -454,7 +454,7 @@ bool isWindowVisible(const PHLWINDOW& window) {
     if (!window || !window->mapped() || window->isHidden() || !window->m_workspace)
         return false;
     if (Render::renderer())
-        return Render::renderer()->shouldRenderWindow(window);
+        return window->presentation().visible();
     return static_cast<bool>(window->m_state & Desktop::View::WINDOW_STATE_PINNED) || window->m_workspace->visible();
 }
 

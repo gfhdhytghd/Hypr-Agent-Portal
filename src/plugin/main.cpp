@@ -2,8 +2,8 @@
 #include "plugin/cursor_visual.hpp"
 
 #include <deque>
+#include <hyprland/src/actions/Actions.hpp>
 #include <hyprland/src/config/ConfigManager.hpp>
-#include <hyprland/src/config/shared/actions/ConfigActions.hpp>
 #include <hyprland/src/plugins/PluginAPI.hpp>
 #include <hyprland/src/config/values/ConfigValues.hpp>
 
@@ -16,10 +16,13 @@
 #include <hyprland/src/desktop/state/WindowState.hpp>
 #include <hyprland/src/desktop/view/window/Window.hpp>
 #include <hyprland/src/desktop/view/window/WindowPresentation.hpp>
+#include <hyprland/src/devices/DeviceEvents.hpp>
+#include <hyprland/src/devices/IKeyboard.hpp>
 #include <hyprland/src/fullscreen/FullscreenController.hpp>
 #include <hyprland/src/event/EventBus.hpp>
 #include <hyprland/src/helpers/time/Time.hpp>
 #include <hyprland/src/input/InputManager.hpp>
+#include <hyprland/src/output/Damage.hpp>
 #include <hyprland/src/seat/SeatManager.hpp>
 #include <hyprland/src/eventLoop/EventLoopManager.hpp>
 #include <hyprland/src/eventLoop/EventLoopTimer.hpp>
@@ -347,7 +350,7 @@ void damageAgentIndicator() {
         return;
     for (auto& [id, cursor] : g_agentCursors.entries) {
         for (const auto& box : cursor.damagedBoxes)
-            Render::renderer()->damageBox(box);
+            Monitor::Damage::box(box);
         cursor.damagedBoxes.clear();
     }
 }
@@ -814,7 +817,7 @@ void prepareAgentCursor(const std::string& id, SAgentCursor& cursor, double now)
             continue;
         box.expand(1);
         cursor.damagedBoxes.push_back(box);
-        Render::renderer()->damageBox(box);
+        Monitor::Damage::box(box);
     }
 }
 
@@ -1429,8 +1432,8 @@ void restackRelatedWindowWithRoot(const PHLWINDOW& root, const PHLWINDOW& window
     Desktop::windowState()->raise(window);
 
     if (Render::renderer()) {
-        Render::renderer()->damageWindow(root);
-        Render::renderer()->damageWindow(window);
+        Monitor::Damage::window(root);
+        Monitor::Damage::window(window);
     }
 }
 
@@ -2189,7 +2192,7 @@ bool physicalApprovalKeyHeld() {
     });
 }
 
-void handlePhysicalApprovalKey(const IKeyboard::SKeyEvent& event) {
+void handlePhysicalApprovalKey(const Input::SKeyEvent& event) {
     expirePhysicalApprovalChallenge();
     if (!g_physicalApprovalChallenge || event.state != WL_KEYBOARD_KEY_STATE_PRESSED || event.keycode != KEY_F12)
         return;
@@ -2889,7 +2892,7 @@ bool validManageWorkspace(const std::string& selector) {
     return id.has_value();
 }
 
-SDispatchResult manageActionResult(Config::Actions::ActionResult result) {
+SDispatchResult manageActionResult(Actions::ActionResult result) {
     if (!result)
         return {.success = false, .error = result.error().message};
     return {.passEvent = result->passEvent, .success = true};
@@ -2913,7 +2916,7 @@ SDispatchResult dispatchWorkspaceManage(const std::string& action, const std::ve
         const PHLWORKSPACE workspace = resolveManageWorkspace(parts[1]);
         if (!workspace || !workspace->space() || workspace->type() == Workspace::eWorkspaceType::SPECIAL)
             return {.success = false, .error = "workspace_rename target is stale or not found"};
-        return manageActionResult(Config::Actions::renameWorkspace(workspace, parts[2]));
+        return manageActionResult(Actions::renameWorkspace(workspace, parts[2]));
     }
 
     if (action == "workspace_switch" || action == "workspace_create" || action == "workspace_activate") {
@@ -2927,7 +2930,7 @@ SDispatchResult dispatchWorkspaceManage(const std::string& action, const std::ve
         // Existing objects are held strongly and acted on directly.  For an
         // absent create/activate selector, changeWorkspace resolves, creates,
         // and activates synchronously on this compositor thread.
-        return workspace ? manageActionResult(Config::Actions::changeWorkspace(workspace)) : manageActionResult(Config::Actions::changeWorkspace(parts[1]));
+        return workspace ? manageActionResult(Actions::changeWorkspace(workspace)) : manageActionResult(Actions::changeWorkspace(parts[1]));
     }
 
     if (action == "special_show" || action == "special_hide" || action == "special_toggle") {
@@ -2937,7 +2940,7 @@ SDispatchResult dispatchWorkspaceManage(const std::string& action, const std::ve
         if (!workspace) {
             if (action == "special_hide")
                 return {.success = true};
-            const auto created = Config::Actions::changeWorkspace(parts[1]);
+            const auto created = Actions::changeWorkspace(parts[1]);
             if (!created)
                 return manageActionResult(created);
             workspace = resolveManageWorkspace(parts[1]);
@@ -2962,7 +2965,7 @@ SDispatchResult dispatchWorkspaceManage(const std::string& action, const std::ve
         }
         if (!visibleOn.empty())
             return {.success = true};
-        return manageActionResult(Config::Actions::changeWorkspace(workspace));
+        return manageActionResult(Actions::changeWorkspace(workspace));
     }
 
     return {.success = false, .error = "unsupported workspace management action"};
@@ -3017,17 +3020,17 @@ SDispatchResult dispatchManage(const std::string& args) {
         if (const auto error = requireCount(2); error)
             return *error;
         if (action == "focus")
-            return manageActionResult(Config::Actions::focus(window));
+            return manageActionResult(Actions::focus(window));
         if (action == "close")
-            return manageActionResult(Config::Actions::closeWindow(window));
+            return manageActionResult(Actions::closeWindow(window));
         if (action == "floating")
-            return manageActionResult(Config::Actions::floatWindow(Config::Actions::TOGGLE_ACTION_ENABLE, window));
+            return manageActionResult(Actions::floatWindow(Actions::TOGGLE_ACTION_ENABLE, window));
         if (action == "tiled")
-            return manageActionResult(Config::Actions::floatWindow(Config::Actions::TOGGLE_ACTION_DISABLE, window));
+            return manageActionResult(Actions::floatWindow(Actions::TOGGLE_ACTION_DISABLE, window));
         const bool desired = action == "pin";
         if (static_cast<bool>(window->m_state & Desktop::View::WINDOW_STATE_PINNED) == desired)
             return {.success = true};
-        return manageActionResult(Config::Actions::pinWindow(desired ? Config::Actions::TOGGLE_ACTION_ENABLE : Config::Actions::TOGGLE_ACTION_DISABLE, window));
+        return manageActionResult(Actions::pinWindow(desired ? Actions::TOGGLE_ACTION_ENABLE : Actions::TOGGLE_ACTION_DISABLE, window));
     }
 
     if (action == "move" || action == "resize") {
@@ -3038,13 +3041,13 @@ SDispatchResult dispatchManage(const std::string& args) {
         if (!first || !second)
             return {.success = false, .error = "management coordinates or size are invalid"};
         const Vector2D value{static_cast<double>(*first), static_cast<double>(*second)};
-        return manageActionResult(action == "move" ? Config::Actions::move(value, false, window) : Config::Actions::resize(value, false, window));
+        return manageActionResult(action == "move" ? Actions::move(value, false, window) : Actions::resize(value, false, window));
     }
 
     if (action == "maximize" || action == "unmaximize" || action == "fullscreen" || action == "unfullscreen") {
         if (const auto error = requireCount(2); error)
             return *error;
-        auto focused = manageActionResult(Config::Actions::focus(window));
+        auto focused = manageActionResult(Actions::focus(window));
         if (!focused.success)
             return focused;
         if (!window->mapped() || Desktop::focusState()->window() != window)
@@ -3053,7 +3056,7 @@ SDispatchResult dispatchManage(const std::string& args) {
         const bool enable = action == "maximize" || action == "fullscreen";
         const auto mode = maximize ? Fullscreen::FSMODE_MAXIMIZED : Fullscreen::FSMODE_FULLSCREEN;
         if (Fullscreen::controller()->isFullscreen(window, mode) != enable)
-            return manageActionResult(Config::Actions::fullscreenWindow(mode, true, window));
+            return manageActionResult(Actions::fullscreenWindow(mode, true, window));
         return {.success = true};
     }
 
@@ -3070,7 +3073,7 @@ SDispatchResult dispatchManage(const std::string& args) {
         else if (parts[3] != "silent")
             return {.success = false, .error = "move_to_workspace mode must be follow or silent"};
     }
-    return manageActionResult(Config::Actions::moveToWorkspace(parts[2], !follow, window));
+    return manageActionResult(Actions::moveToWorkspace(parts[2], !follow, window));
 }
 
 SDispatchResult dispatchPanic(const std::string& args) {
@@ -3385,16 +3388,16 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     });
     g_renderStageListener = Event::bus()->m_events.render.stage.listen([](const Event::SRenderStageEvent& event) { renderAgentIndicator(event); });
     g_keyboardInputListener = Event::bus()->m_events.input.keyboard.key.listen(
-        [](const IKeyboard::SKeyEvent& event, Event::SCallbackInfo&) {
+        [](const Input::SKeyEvent& event, Event::SCallbackInfo&) {
             handlePhysicalApprovalKey(event);
             handleHumanTakeover(false);
         });
     g_pointerButtonInputListener = Event::bus()->m_events.input.mouse.button.listen(
-        [](const IPointer::SButtonEvent&, Event::SCallbackInfo&) { handleHumanTakeover(true); });
+        [](const Input::SPointerButtonEvent&, Event::SCallbackInfo&) { handleHumanTakeover(true); });
     g_pointerMotionInputListener = Event::bus()->m_events.input.mouse.move.listen(
         [](const Vector2D&, Event::SCallbackInfo&) { handleHumanTakeover(true); });
     g_pointerAxisInputListener = Event::bus()->m_events.input.mouse.axis.listen(
-        [](const IPointer::SAxisEvent&, Event::SCallbackInfo&) { handleHumanTakeover(true); });
+        [](const Input::SPointerAxisEvent&, Event::SCallbackInfo&) { handleHumanTakeover(true); });
     HyprlandAPI::reloadConfig();
 
     return {
